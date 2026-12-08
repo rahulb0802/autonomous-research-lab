@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec /home/rahul/.local/share/comps-slack/venv/bin/python /home/rahul/.local/share/comps-slack/slack-reply.py "$@"

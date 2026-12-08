@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# start-agents [comp ...]   (default: squares; quantum and santa are shut down, bdb is manual)
+# Starts each competition's orchestrator (Fable, medium effort) in its own tmux session with
+# Remote Control on. Subagents (experimenter/researcher/analyst/verifier) are defined in ~/.claude/agents/.
+#  - First run for a competition: opens a fresh session; attach and give it the kickoff prompt.
+#  - Later runs (e.g. after a reboot): resumes the last conversation and restarts its /loop.
+# It never types into a dialog: it answers the folder-trust prompt explicitly and only sends /loop once
+# Claude Code is up (Remote Control banner visible).
+set -uo pipefail
+comps=("$@"); [ ${#comps[@]} -gt 0 ] || comps=(squares)
+CLAUDE="$HOME/.local/bin/claude"
+MODEL="${ORCH_MODEL:-fable}"
+EFFORT="${ORCH_EFFORT:-medium}"
+# hard cap on concurrent subagents per orchestrator: 3 experimenters + 2 researchers/analysts + 1 verifier
+ENV="CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=${MAX_SUBAGENTS:-6}"
+
+wait_ready() {  # wait_ready <session>: answer trust prompt if shown; succeed once Claude Code is up
+  local s=$1
+  for _ in $(seq 1 45); do
+    sleep 2
+    local pane; pane=$(tmux capture-pane -p -t "$s" 2>/dev/null) || return 1
+    if echo "$pane" | grep -q "trust this folder"; then
+      tmux send-keys -t "$s" Down; sleep 0.5; tmux send-keys -t "$s" Enter; continue
+    fi
+    if echo "$pane" | grep -q "didn't start\|command not found"; then return 1; fi
+    if echo "$pane" | grep -qE "remote-control is active|/rc active"; then return 0; fi
+  done
+  return 1
+}
+
+for c in "${comps[@]}"; do
+  dir="$HOME/comps/$c"
+  [ -d "$dir" ] || { echo "no such competition folder: $dir"; continue; }
+  if tmux has-session -t "$c" 2>/dev/null; then echo "$c: already running (tmux attach -t $c)"; continue; fi
+  # the session resolves its git repo at startup; make sure the competition repo exists first, or
+  # worktrees land in the parent ~/comps repo (squares bug, 2026-11-22)
+  [ -d "$dir/.git" ] || git -C "$dir" init -q -b main
+  proj="$HOME/.claude/projects/$(echo "$dir" | sed 's#[/.]#-#g')"
+  if ls "$proj"/*.jsonl >/dev/null 2>&1; then
+    tmux new-session -d -s "$c" -c "$dir" "env $ENV $CLAUDE --continue --model $MODEL --effort $EFFORT --remote-control; exec bash"
+    if wait_ready "$c"; then
+      sleep 5
+      tmux send-keys -t "$c" -l "/loop"; sleep 1.5; tmux send-keys -t "$c" Enter
+      # the slash-command menu can swallow the first Enter; press again while /loop is still sitting unsent
+      for _ in 1 2 3; do
+        sleep 3
+        tmux capture-pane -p -t "$c" | python3 -c "import sys; L=[l.strip() for l in sys.stdin if l.lstrip().startswith(\"❯\")]; sys.exit(0 if L and L[-1]==\"❯ /loop\" else 1)" || break
+        tmux send-keys -t "$c" Enter
+      done
+      echo "$c: resumed previous session ($MODEL, effort $EFFORT) and restarted /loop"
+    else
+      echo "$c: FAILED to start cleanly; inspect with: tmux attach -t $c"; exit 1
+    fi
+  else
+    tmux new-session -d -s "$c" -c "$dir" "env $ENV $CLAUDE -n $c --model $MODEL --effort $EFFORT --remote-control; exec bash"
+    if wait_ready "$c"; then
+      echo "$c: new orchestrator started ($MODEL, effort $EFFORT). Send the kickoff with: kickoff-agent $c <url>"
+    else
+      echo "$c: FAILED to start cleanly; inspect with: tmux attach -t $c"; exit 1
+    fi
+  fi
+done

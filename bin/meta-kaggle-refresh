@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Daily Meta Kaggle cache for the competition agents (sanctioned alternative to browsing Kaggle forums).
+# Downloads the forum + competition tables of kaggle/meta-kaggle and builds ~/comps/.meta-kaggle/meta.duckdb
+# Run by meta-kaggle-refresh.timer (daily, after Kaggle's ~20:10 UTC update). Log: ~/comps/.meta-kaggle/refresh.log
+set -euo pipefail
+OUT=~/comps/.meta-kaggle
+TMP=$OUT/tmp
+K=~/comps/.venv/bin/kaggle
+PY=~/comps/.venv/bin/python
+mkdir -p "$OUT" "$TMP"
+exec >> "$OUT/refresh.log" 2>&1
+echo "=== $(date -u +%FT%TZ) refresh start"
+cd "$TMP"
+for f in Competitions.csv Forums.csv ForumTopics.csv ForumMessages.csv; do
+  rm -f "$f" "$f.zip"
+  $K datasets download kaggle/meta-kaggle -f "$f" -p . -q
+  [ -f "$f.zip" ] && unzip -o -q "$f.zip" && rm -f "$f.zip"
+  ls -la "$f"
+done
+$PY - <<'EOF'
+import duckdb, os, shutil, time
+out = os.path.expanduser("~/comps/.meta-kaggle")
+tmp = f"{out}/tmp"
+db_new = f"{out}/meta.duckdb.new"
+if os.path.exists(db_new):
+    os.remove(db_new)
+con = duckdb.connect(db_new)
+opts = "header=true, quote='\"', escape='\"', all_varchar=true, max_line_size=50000000, parallel=false"
+ts = lambda c: f"try_strptime({c}, '%m/%d/%Y %H:%M:%S') AS {c}"
+con.execute(f"""CREATE TABLE competitions AS SELECT Id::BIGINT AS Id, Slug, Title, Subtitle, HostSegmentTitle,
+    ForumId::BIGINT AS ForumId, {ts('EnabledDate')}, {ts('DeadlineDate')}, EvaluationAlgorithmName,
+    EvaluationAlgorithmDescription, MaxDailySubmissions, MaxTeamSize, RewardType, RewardQuantity, TotalTeams,
+    TotalCompetitors, TotalSubmissions
+    FROM read_csv('{tmp}/Competitions.csv', {opts})""")
+con.execute(f"""CREATE TABLE forums AS SELECT Id::BIGINT AS Id, try_cast(ParentForumId AS BIGINT) AS ParentForumId, Title
+    FROM read_csv('{tmp}/Forums.csv', {opts})""")
+con.execute(f"""CREATE TABLE forum_topics AS SELECT Id::BIGINT AS Id, ForumId::BIGINT AS ForumId,
+    try_cast(KernelId AS BIGINT) AS KernelId, {ts('CreationDate')}, {ts('LastCommentDate')}, Title,
+    IsSticky, try_cast(TotalViews AS BIGINT) AS TotalViews, try_cast(Score AS BIGINT) AS Score,
+    try_cast(TotalMessages AS BIGINT) AS TotalMessages, try_cast(TotalReplies AS BIGINT) AS TotalReplies
+    FROM read_csv('{tmp}/ForumTopics.csv', {opts})""")
+con.execute(f"""CREATE TABLE forum_messages AS SELECT Id::BIGINT AS Id, ForumTopicId::BIGINT AS ForumTopicId,
+    try_cast(PostUserId AS BIGINT) AS PostUserId, {ts('PostDate')},
+    try_cast(ReplyToForumMessageId AS BIGINT) AS ReplyToForumMessageId,
+    coalesce(nullif(RawMarkdown, ''), Message) AS Text, Medal
+    FROM read_csv('{tmp}/ForumMessages.csv', {opts})""")
+# every post of every competition forum (incl. sub-forums), with competition slug
+con.execute("""CREATE VIEW competition_posts AS
+    WITH cf AS (
+      SELECT c.Slug, c.Title AS CompetitionTitle, f.Id AS ForumId FROM competitions c JOIN forums f ON f.Id = c.ForumId
+      UNION SELECT c.Slug, c.Title, f.Id FROM competitions c JOIN forums f ON f.ParentForumId = c.ForumId)
+    SELECT cf.Slug, cf.CompetitionTitle, t.Id AS TopicId, t.Title AS TopicTitle, t.IsSticky, t.Score AS TopicScore,
+           t.CreationDate AS TopicCreated, m.Id AS MessageId, m.PostDate, m.PostUserId, m.ReplyToForumMessageId,
+           m.Medal, m.Text,
+           'https://www.kaggle.com/competitions/' || cf.Slug || '/discussion/' || t.Id AS Url
+    FROM cf JOIN forum_topics t ON t.ForumId = cf.ForumId JOIN forum_messages m ON m.ForumTopicId = t.Id""")
+# NOTE: Meta Kaggle omits the forums of active Featured/Playground competitions (incl. our four).
+# This cache is for PAST competitions; current discussions come from `kaggle competitions topics`.
+con.execute("CREATE TABLE refresh_info AS SELECT now() AS refreshed_at, max(PostDate) AS newest_post FROM forum_messages")
+n = con.execute("SELECT count(DISTINCT Slug), count(DISTINCT TopicId), count(*) FROM competition_posts").fetchall()
+print("competition_posts (competitions, topics, messages):", n)
+print("refresh_info:", con.execute("SELECT * FROM refresh_info").fetchall())
+con.close()
+os.replace(db_new, f"{out}/meta.duckdb")   # atomic swap; readers never see a half-built db
+shutil.rmtree(tmp, ignore_errors=True)
+EOF
+chmod -R a+rX "$OUT"
+echo "=== $(date -u +%FT%TZ) refresh done ($(du -sh $OUT/meta.duckdb | cut -f1))"

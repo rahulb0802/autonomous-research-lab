@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Daily 7:15 AM Central: ask each running competition agent to write its report section.
+# Only types into a tmux pane that is actually running Claude Code (never into a bare shell).
+MSG="It's report time: append your section to ~/comps/reports/$(TZ=America/Chicago date +%F).md now (format in ~/comps/CLAUDE.md), then continue your loop."
+for c in quantum santa squares bdb; do
+  if tmux has-session -t "$c" 2>/dev/null; then
+    cmd=$(tmux display -p -t "$c" '#{pane_current_command}')
+    if [[ "$cmd" == claude* || "$cmd" == node* ]]; then
+      tmux send-keys -t "$c" -l "$MSG"; sleep 0.5; tmux send-keys -t "$c" Enter
+      echo "$(date -u +%FT%TZ) nudged $c" >> ~/comps/agent-report-nudge.log
+    else
+      echo "$(date -u +%FT%TZ) skipped $c (pane runs $cmd)" >> ~/comps/agent-report-nudge.log
+    fi
+  fi
+done

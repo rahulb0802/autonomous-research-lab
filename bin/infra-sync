@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# infra-sync [--push]   copy the live system files on agent-box into ~/infra, scan for secrets, commit.
+# With --push, also push to GitHub (deploy key ~/.ssh/infra_deploy). The live files stay where they are;
+# this repo is a backup and history, not the place to edit. Edit the live file, then run infra-sync.
+set -euo pipefail
+R=$HOME/infra
+cd "$R"
+
+rm -rf bin systemd claude comps slack
+mkdir -p bin systemd claude/agents comps slack
+
+# scripts (no editor backups or caches)
+for f in "$HOME"/bin/*; do
+  b=$(basename "$f")
+  case "$b" in *.bak*|__pycache__|squares-restart|README.md) continue ;; esac
+  [ -f "$f" ] && cp -p "$f" bin/
+done
+
+# systemd units for this system (skips the retired one-time squares-restart units)
+for f in /etc/systemd/system/{cbox,agent,comps,meta,squares}*.{service,timer}; do
+  [ -f "$f" ] || continue
+  case "$(basename "$f")" in squares-restart.*) continue ;; esac
+  cp -p "$f" systemd/
+done
+
+# Claude Code config: subagent definitions, loop prompt, settings (no credentials, history or transcripts)
+cp -p "$HOME"/.claude/agents/*.md claude/agents/
+cp -p "$HOME"/.claude/loop.md "$HOME"/.claude/settings.json claude/
+
+# Slack bot (Socket Mode listener) and reply helper; tokens are read at runtime from ~/.config/comps-notify
+cp -p "$HOME"/.local/share/comps-slack/*.py slack/
+
+# shared rules for all competitions
+cp -p "$HOME"/comps/CLAUDE.md "$HOME"/comps/.gitignore comps/ 2>/dev/null || cp -p "$HOME"/comps/CLAUDE.md comps/
+
+# secret scan: refuse to commit anything that looks like a token or key
+if grep -rnIE --exclude=infra-sync '(xox[abpr]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|ghp_[A-Za-z0-9]{20,}|github_pat_|sk-ant-[A-Za-z0-9_-]{10,}|KGAT_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|hooks\.slack\.com/services/T)' \
+     bin systemd claude comps slack; then
+  echo "infra-sync: possible secret found above; nothing committed" >&2
+  exit 1
+fi
+
+git add -A
+if git diff --cached --quiet; then
+  echo "infra-sync: no changes"
+else
+  git commit -q -m "Sync from agent-box $(date -u +%F)"
+  echo "infra-sync: committed $(git rev-parse --short HEAD)"
+fi
+if [ "${1:-}" = "--push" ]; then
+  GIT_SSH_COMMAND="ssh -i $HOME/.ssh/infra_deploy -o IdentitiesOnly=yes" git push -q origin main
+  echo "infra-sync: pushed"
+fi

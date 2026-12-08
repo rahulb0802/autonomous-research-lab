@@ -1,0 +1,8 @@
+[Unit]
+Description=Ask competition agents to write their daily report section
+
+[Service]
+Type=oneshot
+User=rahul
+Environment=HOME=/home/rahul
+ExecStart=/home/rahul/bin/agent-report-nudge

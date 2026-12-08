@@ -1,0 +1,11 @@
+[Unit]
+Description=cbox idle watchdog: deallocate idle compute-box
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=rahul
+Environment=HOME=/home/rahul
+Environment=PATH=/home/rahul/bin:/home/rahul/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/rahul/bin/cbox watchdog
+TimeoutStartSec=1500

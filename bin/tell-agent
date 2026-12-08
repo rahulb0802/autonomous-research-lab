@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# tell-agent <comp> <message | @file> : type a message into an orchestrator session and verify it arrived.
+# Appends a short unique tag like [m4821] and looks for it on screen, so wrapped or collapsed display
+# can't cause false "not delivered". Waits before retrying so a message is never sent twice.
+set -uo pipefail
+c="$1"; shift
+msg="$*"
+[ "${msg:0:1}" = "@" ] && msg=$(cat "${msg:1}")
+tmux has-session -t "$c" 2>/dev/null || { echo "$c: no session"; exit 2; }
+tag="[m$(( RANDOM % 9000 + 1000 ))]"
+msg="$msg $tag"
+seen() { tmux capture-pane -p -t "$c" -S -1000 | tr -d '\n' | grep -cF "$tag"; }
+for try in 1 2 3; do
+  tmux send-keys -t "$c" -l "$msg"; sleep 1.5; tmux send-keys -t "$c" Enter
+  for _ in 1 2 3 4 5 6; do sleep 3; [ "$(seen)" -gt 0 ] && { echo "$c: delivered $tag (try $try)"; exit 0; }; done
+  tmux send-keys -t "$c" C-u; sleep 2
+done
+echo "$c: NOT delivered after 3 tries"; exit 1

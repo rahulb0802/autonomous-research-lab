@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the Meta Kaggle cache for the competition agents
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=rahul
+Environment=HOME=/home/rahul
+ExecStart=/home/rahul/bin/meta-kaggle-refresh
+TimeoutStartSec=3600

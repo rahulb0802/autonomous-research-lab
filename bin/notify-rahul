@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Urgent "Needs Rahul" alert to his Slack (max 5/day per competition).
+exec ~/bin/comps-slack notify "$@"

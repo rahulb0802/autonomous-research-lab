@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Meta Kaggle cache refresh (Mondays 21:00 UTC, after Kaggle's daily update)
+
+[Timer]
+OnCalendar=Mon *-*-* 21:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Resume the squares orchestrator (tmux + Claude Code /loop) after boot
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+User=rahul
+Environment=HOME=/home/rahul
+Environment=PATH=/home/rahul/bin:/home/rahul/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/sleep 30
+ExecStart=/home/rahul/bin/start-agents squares
+RemainAfterExit=yes
+KillMode=process
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

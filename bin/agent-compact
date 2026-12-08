@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Compact an orchestrator once its context passes THRESHOLD. Run every 10 min by agent-compact.timer.
+Usage: agent-compact [--dry-run]   (--dry-run prints each context size and sends nothing)"""
+import datetime as dt
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+THRESHOLD = 400_000
+RETRY_SECONDS = 30 * 60  # don't resend while a compaction may still be queued or running
+COMPS = ["quantum", "santa", "bdb", "squares"]
+HOME = os.path.expanduser("~")
+PROJECTS = f"{HOME}/.claude/projects"
+STATE = f"{HOME}/comps/.agent-compact-state.json"
+LOG = f"{HOME}/comps/notify.log"
+TAIL_BYTES = 4_000_000
+MESSAGE = ("/compact Keep: current phase, decisions from Rahul, jobs in flight and what each is for, open "
+           "questions. Afterwards re-read ~/comps/CLAUDE.md, your competition's CLAUDE.md, PHASE.md and the "
+           "end of EXPERIMENTS.md.")
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True)
+
+
+def claude_running(session):
+    r = tmux("display", "-p", "-t", session, "#{pane_pid}")
+    if r.returncode or not r.stdout.strip():
+        return False
+    ps = subprocess.run(["ps", "-o", "comm=", "--ppid", r.stdout.strip()], capture_output=True, text=True)
+    return "claude" in ps.stdout.split()
+
+
+def context_tokens(comp):
+    """Context size of the orchestrator's latest main-thread turn, or None."""
+    files = glob.glob(f"{PROJECTS}/-home-rahul-comps-{comp}/*.jsonl")
+    if not files:
+        return None
+    path = max(files, key=os.path.getmtime)
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - TAIL_BYTES))
+        lines = f.read().decode("utf-8", "ignore").splitlines()
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("subtype") == "compact_boundary":
+            return None  # just compacted; no turn since, so the last usage figure is stale
+        if d.get("type") != "assistant" or d.get("isSidechain"):
+            continue
+        u = (d.get("message") or {}).get("usage") or {}
+        n = sum(u.get(k, 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        if n:
+            return n
+    return None
+
+
+def prompt_empty(session):
+    """True only if the input box is visibly empty, so we never mix into text someone is typing."""
+    screen = tmux("capture-pane", "-p", "-t", session).stdout.splitlines()
+    for line in reversed(screen):
+        if line.lstrip().startswith("❯"):
+            return line.strip() == "❯"
+    return False
+
+
+def send(session):
+    tmux("send-keys", "-t", session, "-l", MESSAGE)
+    time.sleep(1.5)
+    tmux("send-keys", "-t", session, "Enter")
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def log(text):
+    with open(LOG, "a") as f:
+        f.write(f"{dt.datetime.now(dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ} {text}\n")
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    state = load_state()
+    for c in COMPS:
+        if tmux("has-session", "-t", c).returncode or not claude_running(c):
+            if dry:
+                print(f"{c}: no running session")
+            continue
+        n = context_tokens(c)
+        if dry:
+            print(f"{c}: context {n}, threshold {THRESHOLD}, prompt empty: {prompt_empty(c)}")
+            continue
+        if n is None or n < THRESHOLD or time.time() - state.get(c, 0) < RETRY_SECONDS or not prompt_empty(c):
+            continue
+        send(c)
+        state[c] = time.time()
+        json.dump(state, open(STATE, "w"))
+        log(f"compact sent to {c} at {n} context tokens")
+
+
+if __name__ == "__main__":
+    main()

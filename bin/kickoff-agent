@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# kickoff.sh <comp> <kaggle-url> : send the kickoff prompt, then /loop, to a running orchestrator session
+c="$1"; url="$2"
+P="You are the $c orchestrator. Competition: $url. Read ~/comps/CLAUDE.md in full (especially \"Startup phases\" and \"Orchestration\") and ~/bin/cbox-README.md. Work through the startup phases in order, tracking them in PHASE.md: Phase 1 understand the competition holistically with the browser (overview, evaluation, rules, data, discussions) and profile the data; Phase 2 set up the environment and a robust evaluation system, smoke test only; Phase 3 deep research with the deep-research skill plus browser researchers (papers, GitHub, Kaggle discussions, notebooks, writeups). Only then Phase 4: experiments via the orchestration loop. No experiments before Phase 4. Use the subagents (experimenter, researcher, analyst, verifier) as described. Begin Phase 1 now."
+tmux send-keys -t "$c" -l "$P"; sleep 1; tmux send-keys -t "$c" Enter
+sleep 8
+tmux send-keys -t "$c" -l "/loop"; sleep 1; tmux send-keys -t "$c" Enter
+echo "$c: kickoff + /loop sent"

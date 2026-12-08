@@ -1,0 +1,12 @@
+[Unit]
+Description=Slack bridge between Rahul and the competition orchestrators
+After=network-online.target
+[Service]
+User=rahul
+Environment=HOME=/home/rahul
+Environment=PATH=/home/rahul/bin:/home/rahul/.local/bin:/usr/bin:/bin
+ExecStart=/home/rahul/.local/share/comps-slack/venv/bin/python /home/rahul/.local/share/comps-slack/comps-slack-bot.py
+Restart=always
+RestartSec=20
+[Install]
+WantedBy=multi-user.target

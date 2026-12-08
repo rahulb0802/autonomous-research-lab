@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""cbox: dispatch jobs from agent-box to compute-box, with per-job core allocation.
+
+Commands: start | stop [--force] | status | run <comp> <job_dir> --cores N [--name NAME]
+          cancel <job_id> | logs <job_id> [-f] [-n N] | fetch <job_id> | list | watchdog
+See ~/bin/cbox-README.md.
+"""
+import argparse, datetime as dt, fcntl, json, os, random, shlex, shutil, string, subprocess, sys, time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HOME = Path.home()
+COMPS = HOME / "comps"
+LOG = COMPS / "cbox.log"
+STATE = COMPS / ".cbox-state.json"
+LOCK = COMPS / ".cbox.lock"
+RG = os.environ.get("CBOX_RG", "rg-kaggle-comps")
+VM = os.environ.get("CBOX_VM", "compute-box")
+HOST = os.environ.get("CBOX_HOST", "compute-box")  # ~/.ssh/config alias -> static private IP
+# The managed identity only has a role on compute-box, so `az login --identity` sees no
+# subscription; pass it explicitly on every call.
+# Set CBOX_SUB, or put the subscription id in ~/.config/cbox/subscription.
+_SUB_FILE = HOME / ".config" / "cbox" / "subscription"
+SUB = os.environ.get("CBOX_SUB") or (_SUB_FILE.read_text().strip() if _SUB_FILE.exists() else "")
+IDLE_MIN = float(os.environ.get("CBOX_IDLE_MIN", "20"))
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15"]
+DEFAULT_CORES = 16
+STAGING = COMPS / ".cbox-staging"          # local snapshots of submitted job dirs
+START_WAIT_RUN = 600                       # `cbox run` waits this long for a starting box, then leaves the job queued
+START_WAIT_LONG = 1800                     # `cbox start` waits this long
+PRIORITY = {"bdb": 0, "squares": 1}  # quantum and santa are shut down   # tie-break only (fair share decides first)
+# Daily compute cap (hours the box is allocated per Central day). Deliberately not an env var, so only
+# an edit to this file changes it. New launches stop at CAP - DRAIN; at CAP running jobs are paused and
+# resume from checkpoint after midnight Central.
+CAP_TZ = ZoneInfo("America/Chicago")
+CAP_HOURS = 12.0
+CAP_DRAIN_HOURS = 1.0
+CAP_MAX_TICK_MIN = 15
+ACTIVE = {"running"}
+RESUMABLE = {"evicted", "interrupted"}
+WAITING = {"queued"} | RESUMABLE
+FINAL = {"done", "failed", "cancelled"}
+THREAD_VARS = ["OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_MAX_THREADS",
+               "NUMBA_NUM_THREADS", "POLARS_MAX_THREADS", "RAYON_NUM_THREADS", "CBOX_CORES"]
+
+
+# ---------- helpers ----------
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso(t=None):
+    return (t or now()).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s):
+    return dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+
+def log(msg, echo=True):
+    line = f"{iso()} [{os.environ.get('CBOX_CALLER', 'cli')}] {msg}"
+    COMPS.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+    if echo:
+        print(msg, file=sys.stderr)  # stdout is reserved for data (job ids, tables)
+
+
+def die(msg, code=1):
+    log(f"ERROR: {msg}", echo=False)
+    print(f"cbox: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(cmd, check=True, capture=True, timeout=None):
+    try:
+        r = subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        die(f"command timed out after {timeout}s: {' '.join(map(shlex.quote, cmd))}")
+    if check and r.returncode != 0:
+        die(f"command failed ({r.returncode}): {' '.join(map(shlex.quote, cmd))}\n{(r.stderr or '').strip()}")
+    return r
+
+
+def az(*args, check=True, timeout=900):
+    r = run(["az", *args, "--subscription", SUB, "--only-show-errors"], check=False, timeout=timeout)
+    if r.returncode != 0 and ("az login" in r.stderr or "expired" in r.stderr.lower()):
+        run(["az", "login", "--identity", "--allow-no-subscriptions", "--output", "none", "--only-show-errors"], check=False)
+        r = run(["az", *args, "--subscription", SUB, "--only-show-errors"], check=False, timeout=timeout)
+    if check and r.returncode != 0:
+        die(f"az {' '.join(args[:3])} failed: {r.stderr.strip()}")
+    return r
+
+
+def ssh(remote_cmd, check=True, timeout=120):
+    return run(["ssh", *SSH_OPTS, HOST, remote_cmd], check=check, timeout=timeout)
+
+
+class Lock:
+    def __enter__(self):
+        COMPS.mkdir(parents=True, exist_ok=True)
+        self.f = open(LOCK, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except Exception:
+        return {}
+
+
+def save_state(s):
+    STATE.write_text(json.dumps(s, indent=1))
+
+
+def touch_active():
+    s = load_state()
+    s["last_active"] = iso()
+    save_state(s)
+
+
+def total_cpus():
+    return int(load_state().get("box_cpus", 64))
+
+
+def cpu_list(cpus):
+    """[0,1,2,5] -> '0-2,5' for taskset."""
+    out, cpus = [], sorted(cpus)
+    i = 0
+    while i < len(cpus):
+        j = i
+        while j + 1 < len(cpus) and cpus[j + 1] == cpus[j] + 1:
+            j += 1
+        out.append(str(cpus[i]) if i == j else f"{cpus[i]}-{cpus[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+# ---------- job registry: ~/comps/<comp>/jobs.jsonl ----------
+def registry(comp):
+    return COMPS / comp / "jobs.jsonl"
+
+
+def read_jobs(comp):
+    p = registry(comp)
+    if not p.exists():
+        return []
+    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+
+def write_jobs(comp, jobs):
+    p = registry(comp)
+    tmp = p.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(j) + "\n" for j in jobs))
+    tmp.replace(p)
+
+
+def all_jobs():
+    out = []
+    for p in sorted(COMPS.glob("*/jobs.jsonl")):
+        out += read_jobs(p.parent.name)
+    return out
+
+
+def find_job(job_id):
+    for j in all_jobs():
+        if j["job_id"] == job_id:
+            return j
+    die(f"unknown job_id {job_id}")
+
+
+def update_job(job, **fields):
+    jobs = read_jobs(job["comp"])
+    for j in jobs:
+        if j["job_id"] == job["job_id"]:
+            j.update(fields)
+            job.update(fields)
+    write_jobs(job["comp"], jobs)
+
+
+def remote_dir(job):
+    return f"jobs/{job['comp']}/{job['job_id']}"
+
+
+def session(job):
+    return f"job_{job['job_id']}"
+
+
+def caller_comp():
+    """Competition folder the caller is working in (None if outside ~/comps/<comp>/)."""
+    try:
+        rel = Path.cwd().resolve().relative_to(COMPS.resolve())
+    except ValueError:
+        return None
+    return rel.parts[0] if rel.parts else None
+
+
+# ---------- compute box ----------
+def cap_day():
+    return now().astimezone(CAP_TZ).date().isoformat()
+
+
+def cap_used():
+    """Minutes the box has been allocated today (Central)."""
+    m = load_state().get("meter") or {}
+    return float(m.get("minutes", 0)) if m.get("day") == cap_day() else 0.0
+
+
+def cap_hours():
+    """CAP_HOURS plus any temporary extension in state "cap_extra": {"hours": N} with either
+    "day": "YYYY-MM-DD" (one day) or "from"/"until": "YYYY-MM-DD" (inclusive range, Central dates)."""
+    x = load_state().get("cap_extra") or {}
+    d = cap_day()
+    on = x.get("day") == d or bool(x.get("from") and x.get("until") and x["from"] <= d <= x["until"])
+    return CAP_HOURS + (float(x.get("hours", 0)) if on else 0.0)
+
+
+def cap_phase():
+    u, cap = cap_used(), cap_hours()
+    if u >= cap * 60:
+        return "closed"
+    return "drain" if u >= (cap - CAP_DRAIN_HOURS) * 60 else "open"
+
+
+def cap_msg():
+    return (f"daily compute cap: {cap_used() / 60:.1f}/{cap_hours():.0f}h used; new work starts after "
+            f"midnight Central")
+
+
+def meter_tick(box):
+    """Called by the watchdog: add time since the last tick if the box is billing."""
+    s = load_state()
+    t, day, m = now(), cap_day(), s.get("meter") or {}
+    last = parse_iso(m["last"]) if m.get("last") else t
+    delta = min(max(0.0, (t - last).total_seconds() / 60), CAP_MAX_TICK_MIN)
+    if m.get("day") != day:
+        m = {"day": day, "minutes": 0.0}
+    if box not in ("deallocated", "unknown"):
+        m["minutes"] = round(float(m.get("minutes", 0)) + delta, 2)
+    m["last"] = iso(t)
+    s["meter"] = m
+    save_state(s)
+
+
+def cap_pause():
+    """Fetch results, mark running jobs for automatic resume, and deallocate."""
+    running = [j for j in all_jobs() if j["status"] in ACTIVE]
+    for j in all_jobs():
+        if j["status"] in ACTIVE | {"done", "failed"} and not j.get("fetched_final"):
+            try:
+                if do_fetch(j, quiet=True) and j["status"] in {"done", "failed"}:
+                    update_job(j, fetched_final=True)
+            except BaseException as e:
+                log(f"cap: fetch failed for {j['job_id']}: {e}")
+    for j in running:
+        update_job(j, status="evicted", evicted_at=iso(), cpus=None, cap_paused=True)
+        log(f"job {j['job_id']} paused by daily cap; resumes from checkpoint after midnight Central")
+    log(f"watchdog: {cap_msg()}; deallocating {VM}")
+    az("vm", "deallocate", "-g", RG, "-n", VM, "--no-wait")
+    s = load_state()
+    s.pop("last_active", None)
+    save_state(s)
+
+
+def power_state():
+    r = az("vm", "get-instance-view", "-g", RG, "-n", VM, "--query",
+           "instanceView.statuses[?starts_with(code,'PowerState/')].code | [0]", "-o", "tsv")
+    return (r.stdout.strip() or "PowerState/unknown").split("/", 1)[1]
+
+
+def wait_ssh(limit=420):
+    t0 = time.time()
+    while time.time() - t0 < limit:
+        if ssh("true", check=False, timeout=20).returncode == 0:
+            return True
+        time.sleep(5)
+    die(f"compute-box did not answer SSH within {limit}s")
+
+
+def remote_job_states(jobs):
+    """Return {job_id: 'running'|'done'|'failed'|'gone'} for jobs, by asking the box once."""
+    if not jobs:
+        return {}
+    parts = []
+    for j in jobs:
+        d, s = remote_dir(j), session(j)
+        parts.append(
+            f"if tmux has-session -t {s} 2>/dev/null; then st=running; "
+            f"elif [ -f ~/{d}/results/DONE ]; then st=done; "
+            f"elif [ -f ~/{d}/.exit_code ]; then st=failed; "
+            f"else st=gone; fi; echo {j['job_id']} $st")
+    r = ssh("; ".join(parts), check=False, timeout=60)
+    if r.returncode != 0:
+        return None
+    out = {}
+    for line in r.stdout.splitlines():
+        k, _, v = line.partition(" ")
+        out[k] = v.strip()
+    return out
+
+
+def refresh(jobs=None, box=None):
+    """Reconcile registry with reality (frees cores of finished jobs). Returns power state."""
+    box = box or power_state()
+    jobs = [j for j in (jobs if jobs is not None else all_jobs()) if j["status"] in ACTIVE]
+    if not jobs:
+        return box
+    if box != "running":
+        # job marked running but the box is not: it was evicted (or deallocated under it)
+        for j in jobs:
+            update_job(j, status="evicted", evicted_at=iso(), cpus=None)
+            log(f"job {j['job_id']} marked evicted (box {box})")
+        return box
+    states = remote_job_states(jobs)
+    if states is None:
+        return box
+    for j in jobs:
+        st = states.get(j["job_id"], "gone")
+        if st == "done":
+            finish(j, "done")
+            log(f"job {j['job_id']} done")
+        elif st == "failed":
+            finish(j, "failed")
+            log(f"job {j['job_id']} failed (run.sh exited non-zero without results/DONE)")
+        elif st == "gone":
+            # box is up but the tmux session and exit marker are missing: box was restarted under it
+            update_job(j, status="evicted", evicted_at=iso(), cpus=None)
+            log(f"job {j['job_id']} marked evicted (session lost)")
+    return box
+
+
+def launch(job, cpus):
+    d, s = remote_dir(job), session(job)
+    n = len(cpus)
+    threads = " ".join(f"{v}={n}" for v in THREAD_VARS)
+    inner = (f"cd ~/{d} && rm -f .exit_code && source ~/comps/.venv/bin/activate && "
+             f"export PATH=$HOME/.local/bin:$PATH CBOX_JOB_ID={job['job_id']} CBOX_COMP={job['comp']} {threads} && "
+             f"echo \"=== cbox launch $(date -u +%FT%TZ) (attempt {job.get('attempts', 1)}, {n} cores: {cpu_list(cpus)})\" >> job.log && "
+             f"taskset -c {cpu_list(cpus)} ./run.sh >> job.log 2>&1; echo $? > .exit_code")
+    ssh(f"tmux new-session -d -s {s} {shlex.quote('bash -c ' + shlex.quote(inner))}")
+
+
+def push(job):
+    src = job["src"].rstrip("/") + "/"
+    ssh(f"mkdir -p ~/{remote_dir(job)}")
+    run(["rsync", "-az", "-e", "ssh " + " ".join(SSH_OPTS), src, f"{HOST}:{remote_dir(job)}/"])
+
+
+def free_cpus():
+    used = set()
+    for j in all_jobs():
+        if j["status"] in ACTIVE and j.get("cpus"):
+            used |= set(j["cpus"])
+    return [c for c in range(total_cpus()) if c not in used]
+
+
+def queue_order(jobs):
+    """Display order: resumed jobs first, then competition priority, then first come first served."""
+    return sorted(jobs, key=lambda j: (0 if j["status"] in RESUMABLE else 1,
+                                       PRIORITY.get(j["comp"], 9), j.get("queued_at") or j["start"]))
+
+
+def comp_queue_key(j):
+    """Order within one competition: resumed jobs first, then first come first served."""
+    return (0 if j["status"] in RESUMABLE else 1, j.get("queued_at") or j["start"])
+
+
+def share():
+    """Guaranteed cores per competition."""
+    return total_cpus() // len(PRIORITY)
+
+
+def usage():
+    """Cores currently held by each competition's running jobs."""
+    used = {c: 0 for c in PRIORITY}
+    for j in all_jobs():
+        if j["status"] in ACTIVE:
+            used[j["comp"]] = used.get(j["comp"], 0) + len(j.get("cpus") or [])
+    return used
+
+
+def plan(include_interrupted=True):
+    """Fair-share decision. Returns (job_to_launch or None, explanation).
+
+    Each competition is guaranteed share() cores whenever it has work waiting. A competition below its
+    share gets cores reserved for its next job (up to its deficit), so borrowers can't take them. Spare,
+    unreserved cores can be borrowed by competitions over their share. Priority only breaks ties within
+    the 'under share' group and within the 'borrowing' group. Within a competition: FIFO (resumed first).
+    Running jobs are never preempted."""
+    waiting = [j for j in all_jobs() if j["status"] in WAITING
+               and (include_interrupted or j["status"] != "interrupted")]
+    if not waiting:
+        return None, "nothing waiting"
+    used, sh, free = usage(), share(), len(free_cpus())
+    heads = {}
+    for j in sorted(waiting, key=comp_queue_key):
+        heads.setdefault(j["comp"], j)
+    need = {c: int(j.get("cores", DEFAULT_CORES)) for c, j in heads.items()}
+    deficit = {c: max(0, sh - used.get(c, 0)) for c in heads}
+    reserve = {c: min(deficit[c], need[c]) for c in heads}
+    order = sorted(heads, key=lambda c: (0 if deficit[c] > 0 else 1, PRIORITY.get(c, 9)))
+    for i, c in enumerate(order):
+        # leave room for reservations of competitions ahead of c in the order: under-share comps
+        # yield only to higher-priority under-share comps; borrowers (reserve 0) yield to every
+        # under-share comp's reservation.
+        others = sum(reserve[d] for d in order[:i])
+        if need[c] <= free - others:
+            return heads[c], ""
+    # Backfill: if nothing above could start, a competition still under its share may use idle cores for a
+    # job that fits inside its own remaining share, even if a bigger job is first in line. Borrowers do not
+    # backfill, so a waiting job can only be delayed by other competitions' guaranteed shares.
+    for c in order:
+        if deficit[c] > 0 and need[c] <= min(free, deficit[c]):
+            return heads[c], ""
+    why = "; ".join(f"{c} needs {need[c]} (using {used.get(c, 0)}/{sh}, reserved {reserve[c]})" for c in order)
+    return None, f"{free} cores free; {why}"
+
+
+def schedule(include_interrupted=True):
+    """Launch waiting jobs under the fair-share policy while cores allow. Box must be running."""
+    if cap_phase() != "open":
+        return
+    while True:
+        j, why = plan(include_interrupted)
+        if j is None:
+            if why != "nothing waiting":
+                log(f"queue: {why}", echo=False)
+            return
+        need = int(j.get("cores", DEFAULT_CORES))
+        cpus = free_cpus()[:need]
+        resumed = j["status"] in RESUMABLE
+        if not j.get("pushed", True) or (resumed and ssh(f"test -d ~/{remote_dir(j)}", check=False).returncode != 0):
+            push(j)
+            update_job(j, pushed=True)
+        attempts = j.get("attempts", 1) + (1 if resumed else 0)
+        update_job(j, status="running", cpus=cpus, attempts=attempts, launched_at=iso())
+        launch(j, cpus)
+        what = f"resumed from checkpoint (attempt {attempts})" if resumed else "launched"
+        log(f"job {j['job_id']} {what} on {need} cores ({cpu_list(cpus)})")
+
+
+def do_fetch(job, quiet=False):
+    dst = COMPS / job["comp"] / "results" / job["job_id"]
+    dst.mkdir(parents=True, exist_ok=True)
+    rs = ["rsync", "-az", "-e", "ssh " + " ".join(SSH_OPTS)]
+    r = run(rs + [f"{HOST}:{remote_dir(job)}/results/", f"{dst}/"], check=False)
+    run(rs + [f"{HOST}:{remote_dir(job)}/job.log", f"{dst}/job.log"], check=False)
+    if r.returncode == 0:
+        update_job(job, fetched=iso())
+        log(f"fetched {job['job_id']} -> {dst}", echo=not quiet)
+    else:
+        log(f"fetch {job['job_id']} failed: {r.stderr.strip()}", echo=not quiet)
+    return r.returncode == 0
+
+
+def start_box_async():
+    """Ask Azure to start the box without waiting (starts can take 15+ minutes). Returns prior state."""
+    box = power_state()
+    if cap_phase() == "open" and box in ("deallocated", "stopped", "deallocating", "stopping", "unknown"):
+        log(f"starting {VM} (was {box}); Azure may take several minutes")
+        az("vm", "start", "-g", RG, "-n", VM, "--no-wait", check=False)
+    return box
+
+
+def wait_up(limit):
+    """Wait (without holding the lock) until the box is running and answers SSH."""
+    t0 = time.time()
+    while time.time() - t0 < limit:
+        if power_state() == "running" and ssh("true", check=False, timeout=20).returncode == 0:
+            r = ssh("nproc --all", check=False)
+            with Lock():
+                s = load_state()
+                if r.returncode == 0 and r.stdout.strip().isdigit():
+                    s["box_cpus"] = int(r.stdout.strip())
+                s["last_active"] = iso()
+                save_state(s)
+            return True
+        time.sleep(15)
+    return False
+
+
+def finish(job, status, **fields):
+    """Move a job to a final state and drop its local staging snapshot."""
+    update_job(job, status=status, ended=iso(), cpus=None, **fields)
+    src = Path(job.get("src", ""))
+    if STAGING in src.parents:
+        shutil.rmtree(src, ignore_errors=True)
+
+
+# ---------- commands ----------
+def cmd_start(a):
+    if cap_phase() != "open":
+        die(cap_msg())
+    start_box_async()
+    if not wait_up(START_WAIT_LONG):
+        die(f"{VM} did not come up within {START_WAIT_LONG // 60} min (Azure capacity?); try again later")
+    with Lock():
+        refresh()
+        schedule()
+    print(f"{VM} is running")
+
+
+def cmd_stop(a):
+    if a.force and os.environ.get("CBOX_ALLOW_FORCE") != "1":
+        die("--force is reserved for Rahul (requires CBOX_ALLOW_FORCE=1). Agents: never interrupt other jobs; "
+            "plain `cbox stop` deallocates once all jobs are done, and the watchdog does it after 20 idle minutes.")
+    with Lock():
+        box = refresh()
+        running = [j for j in all_jobs() if j["status"] in ACTIVE]
+        queued = [j for j in all_jobs() if j["status"] == "queued"]
+        if (running or queued) and not a.force:
+            die("jobs still running or queued: " + ", ".join(j["job_id"] for j in running + queued) +
+                "\n  (they may belong to other competitions; leave the box up, the watchdog deallocates it when idle)")
+        if box == "running":
+            for j in all_jobs():
+                if j["status"] in ACTIVE | {"done", "failed"} and not j.get("fetched_final"):
+                    if do_fetch(j, quiet=True) and j["status"] in {"done", "failed"}:
+                        update_job(j, fetched_final=True)
+            for j in running:
+                ssh(f"tmux kill-session -t {session(j)}", check=False)
+                update_job(j, status="interrupted", interrupted_at=iso(), cpus=None)
+                log(f"interrupted job {j['job_id']} (cbox stop --force); resumes on next cbox start")
+        for j in queued:
+            update_job(j, status="interrupted", interrupted_at=iso())
+            log(f"queued job {j['job_id']} held (cbox stop --force); runs on next cbox start")
+        if box not in ("deallocated", "deallocating"):
+            log(f"deallocating {VM} (was {box})")
+            az("vm", "deallocate", "-g", RG, "-n", VM, "--no-wait")
+            print(f"{VM} is deallocating (takes a few minutes; billing stops when it finishes)")
+        else:
+            print(f"{VM} is {box}")
+
+
+def cmd_status(a):
+    with Lock():
+        box = refresh()
+        if box == "running":
+            schedule()
+    jobs = all_jobs()
+    used = sum(len(j.get("cpus") or []) for j in jobs if j["status"] in ACTIVE)
+    print(f"compute-box: {box}   cores: {used}/{total_cpus()} in use")
+    print(f"daily cap: {cap_used() / 60:.1f}/{cap_hours():.0f}h used today ({cap_phase()}; no new launches after "
+          f"{cap_hours() - CAP_DRAIN_HOURS:.0f}h, running jobs pause at {cap_hours():.0f}h, resets midnight Central)")
+    u, sh = usage(), share()
+    print("fair share: " + "  ".join(f"{c} {u.get(c, 0)}/{sh}" for c in sorted(PRIORITY, key=PRIORITY.get))
+          + "   (guaranteed per competition; idle cores can be borrowed)")
+    live = [j for j in jobs if j["status"] in ACTIVE | WAITING]
+    if not live:
+        print("no running, queued or evicted jobs")
+    for j in [x for x in jobs if x["status"] in ACTIVE] + queue_order([x for x in jobs if x["status"] in WAITING]):
+        extra = f"cpus {cpu_list(j['cpus'])}" if j.get("cpus") else "waiting"
+        print(f"  {j['status']:<11} {j['job_id']:<36} {(j.get('name') or ''):<20} "
+              f"{j.get('cores', DEFAULT_CORES):>3} cores  {extra}")
+
+
+def cmd_run(a):
+    src = Path(a.job_dir).expanduser().resolve()
+    if not (src / "run.sh").is_file() or not os.access(src / "run.sh", os.X_OK):
+        die(f"{src}/run.sh missing or not executable")
+    if not (COMPS / a.comp).is_dir():
+        die(f"unknown competition folder ~/comps/{a.comp}")
+    if a.cores < 1 or a.cores > total_cpus():
+        die(f"--cores must be between 1 and {total_cpus()}")
+    job_id = f"{a.comp}-{now():%Y%m%d-%H%M%S}-{''.join(random.choices(string.ascii_lowercase + string.digits, k=4))}"
+    # snapshot the job dir locally now, so later edits (or a long queue) don't change what runs
+    stage = STAGING / job_id
+    stage.parent.mkdir(parents=True, exist_ok=True)
+    run(["rsync", "-a", "--exclude", ".git", f"{src}/", f"{stage}/"])
+    job = {"job_id": job_id, "comp": a.comp, "name": a.name, "src": str(stage), "orig_src": str(src),
+           "start": iso(), "queued_at": iso(), "status": "queued", "attempts": 1, "cores": a.cores,
+           "pushed": False}
+    with Lock():
+        with open(registry(a.comp), "a") as f:
+            f.write(json.dumps(job) + "\n")
+        log(f"submitted job {job_id} ({a.comp}, name={a.name}, {a.cores} cores, src={src})")
+    if cap_phase() != "open":
+        log(f"job {job_id} is queued; {cap_msg()}")
+        print(job_id)
+        return
+    start_box_async()
+    up = wait_up(START_WAIT_RUN)
+    if up:
+        with Lock():
+            refresh()
+            schedule()
+    st = find_job(job_id)["status"]
+    if st == "queued" and not up:
+        log(f"job {job_id} is queued; {VM} is still starting. It launches automatically when the box is up "
+            f"(watchdog checks every 10 min). Check with `cbox status`.")
+    elif st == "queued":
+        used = usage().get(a.comp, 0)
+        log(f"job {job_id} is queued ({a.comp} is using {used}/{share()} of its guaranteed cores, "
+            f"{len(free_cpus())} cores free); it starts automatically when cores free up. See `cbox status`.")
+    print(job_id)
+
+
+def cmd_cancel(a):
+    j = find_job(a.job_id)
+    mine = caller_comp()
+    if mine and mine != j["comp"] and os.environ.get("CBOX_ALLOW_FORCE") != "1":
+        die(f"job {a.job_id} belongs to {j['comp']}; you can only cancel your own competition's jobs")
+    with Lock():
+        j = find_job(a.job_id)
+        if j["status"] in FINAL:
+            die(f"job {a.job_id} is already {j['status']}")
+        if j["status"] in ACTIVE:
+            ssh(f"tmux kill-session -t {session(j)}", check=False)
+            do_fetch(j, quiet=True)
+        finish(j, "cancelled")
+        log(f"cancelled job {a.job_id}")
+        if power_state() == "running":
+            schedule()
+
+
+def cmd_logs(a):
+    j = find_job(a.job_id)
+    if j["status"] in WAITING:
+        die(f"job {a.job_id} is {j['status']}; it has no log yet (see `cbox status`)")
+    if power_state() != "running":
+        local = COMPS / j["comp"] / "results" / j["job_id"] / "job.log"
+        if local.exists():
+            print(f"(box not running; showing fetched copy {local})")
+            print("".join(local.read_text().splitlines(True)[-a.n:]), end="")
+            return
+        die("compute-box is not running and no fetched log exists")
+    flag = "-F" if a.follow else ""
+    os.execvp("ssh", ["ssh", *SSH_OPTS, HOST, f"tail -n {a.n} {flag} ~/{remote_dir(j)}/job.log"])
+
+
+def cmd_fetch(a):
+    j = find_job(a.job_id)
+    if power_state() != "running":
+        die("compute-box is not running (cbox start first, or results were already fetched)")
+    with Lock():
+        if not do_fetch(j):
+            sys.exit(1)
+
+
+def cmd_list(a):
+    with Lock():
+        box = power_state()
+        if not a.no_refresh:
+            box = refresh(box=box)
+            if box == "running":
+                schedule()
+    print(f"compute-box: {box}")
+    print(f"{'STATUS':<11} {'JOB_ID':<36} {'NAME':<20} {'CORES':<5} {'START':<21} {'TRIES':<5} FETCHED")
+    for j in sorted(all_jobs(), key=lambda j: j["start"]):
+        print(f"{j['status']:<11} {j['job_id']:<36} {(j.get('name') or ''):<20} {j.get('cores', DEFAULT_CORES):<5} "
+              f"{j['start']:<21} {j.get('attempts', 1):<5} {j.get('fetched', '')}")
+
+
+def cmd_watchdog(a):
+    os.environ["CBOX_CALLER"] = "watchdog"
+    with Lock():
+        box = power_state()
+        meter_tick(box)
+        phase = cap_phase()
+        if box != "running":
+            refresh(box=box)  # marks evicted jobs
+            s = load_state(); s.pop("last_active", None); save_state(s)
+            # restart for evicted or queued work (not for jobs Rahul interrupted with stop --force)
+            pending = [j for j in all_jobs() if j["status"] in {"evicted", "queued"}]
+            if pending and phase == "open" and box in ("deallocated", "stopped"):
+                log(f"watchdog: {len(pending)} evicted/queued job(s) waiting; starting {VM} "
+                    f"(jobs launch on a later run once it's up)")
+                start_box_async()
+            return
+        box = refresh(box=box)
+        if phase == "closed" or (phase == "drain" and not any(j["status"] in ACTIVE for j in all_jobs())):
+            cap_pause()
+            return
+        r = ssh("tmux ls -F '#S' 2>/dev/null | grep -c '^job_' || true", check=False)
+        if r.returncode != 0:
+            s = load_state()
+            s.setdefault("unreachable_since", iso()); save_state(s)
+            down = (now() - parse_iso(s["unreachable_since"])).total_seconds() / 60
+            log(f"watchdog: box running but SSH unreachable for {down:.0f} min")
+            if down >= 30:
+                log("watchdog: unreachable >= 30 min, deallocating (running jobs resume on next start)")
+                az("vm", "deallocate", "-g", RG, "-n", VM, "--no-wait")
+                s.pop("unreachable_since", None); s.pop("last_active", None); save_state(s)
+            return
+        s = load_state()
+        if s.pop("unreachable_since", None):
+            save_state(s)
+        schedule(include_interrupted=False)
+        live_sessions = int((r.stdout or "0").strip() or 0)
+        if live_sessions or any(j["status"] in ACTIVE | {"queued", "evicted"} for j in all_jobs()):
+            touch_active()
+            return
+        s = load_state()
+        if "last_active" not in s:
+            touch_active()
+            log("watchdog: box running with no jobs; idle timer started")
+            return
+        idle = (now() - parse_iso(s["last_active"])).total_seconds() / 60
+        if idle < IDLE_MIN:
+            log(f"watchdog: box idle {idle:.0f} min (< {IDLE_MIN:.0f}), leaving it", echo=False)
+            return
+        log(f"watchdog: box idle {idle:.0f} min, fetching results and deallocating")
+        for j in all_jobs():
+            if j["status"] in {"done", "failed"} and not j.get("fetched_final"):
+                if do_fetch(j, quiet=True):
+                    update_job(j, fetched_final=True)
+        az("vm", "deallocate", "-g", RG, "-n", VM, "--no-wait")
+        s.pop("last_active", None); save_state(s)
+        log("watchdog: compute-box deallocation requested")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="cbox", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("start").set_defaults(f=cmd_start)
+    s = sp.add_parser("stop"); s.add_argument("--force", action="store_true"); s.set_defaults(f=cmd_stop)
+    sp.add_parser("status").set_defaults(f=cmd_status)
+    s = sp.add_parser("run"); s.add_argument("comp"); s.add_argument("job_dir"); s.add_argument("--name")
+    s.add_argument("--cores", type=int, default=DEFAULT_CORES,
+                   help=f"cores to reserve (default {DEFAULT_CORES}); the job is pinned to them")
+    s.set_defaults(f=cmd_run)
+    s = sp.add_parser("cancel"); s.add_argument("job_id"); s.set_defaults(f=cmd_cancel)
+    s = sp.add_parser("logs"); s.add_argument("job_id"); s.add_argument("-f", "--follow", action="store_true")
+    s.add_argument("-n", type=int, default=50); s.set_defaults(f=cmd_logs)
+    s = sp.add_parser("fetch"); s.add_argument("job_id"); s.set_defaults(f=cmd_fetch)
+    s = sp.add_parser("list"); s.add_argument("--no-refresh", action="store_true"); s.set_defaults(f=cmd_list)
+    sp.add_parser("watchdog").set_defaults(f=cmd_watchdog)
+    a = p.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

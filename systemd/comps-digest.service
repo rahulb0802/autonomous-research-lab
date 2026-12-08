@@ -1,0 +1,8 @@
+[Unit]
+Description=Post the Claude-written competitions digest to Rahul's Slack
+
+[Service]
+Type=oneshot
+User=rahul
+Environment=HOME=/home/rahul
+ExecStart=/home/rahul/bin/comps-digest-ai

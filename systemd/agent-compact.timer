@@ -1,0 +1,7 @@
+[Unit]
+Description=Check orchestrator context every 10 minutes and compact above 400k
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=30s
+[Install]
+WantedBy=timers.target

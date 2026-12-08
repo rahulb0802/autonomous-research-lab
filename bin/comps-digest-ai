@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Daily Slack digest written by Claude: gathers today's reports and status, asks Claude (Sonnet, no tools)
+# to summarise, posts it to Rahul's Slack. Falls back to the plain digest if Claude fails.
+#   comps-digest-ai            build and post
+#   comps-digest-ai --dry-run  print instead of posting
+set -uo pipefail
+export PATH=$HOME/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+COMPS=~/comps
+TODAY=$(TZ=America/Chicago date +%F)
+YDAY=$(TZ=America/Chicago date -d yesterday +%F)
+CTX=$(mktemp)
+trap 'rm -f "$CTX"' EXIT
+{
+  echo "TODAY (US Central): $TODAY"
+  echo; echo "=== TODAY'S DAILY REPORT ($TODAY) ==="
+  cat "$COMPS/reports/$TODAY.md" 2>/dev/null || echo "(no report file yet today)"
+  echo; echo "=== YESTERDAY'S REPORT ($YDAY), for comparison ==="
+  cat "$COMPS/reports/$YDAY.md" 2>/dev/null | head -150 || echo "(none)"
+  for c in bdb squares; do
+    echo; echo "=== $c: PHASE.md (top) ==="
+    head -12 "$COMPS/$c/PHASE.md" 2>/dev/null || echo "(none)"
+    echo "=== $c: last 8 EXPERIMENTS.md lines ==="
+    tail -8 "$COMPS/$c/EXPERIMENTS.md" 2>/dev/null
+  done
+  echo; echo "=== COMPUTE BOX (cbox status) ==="
+  cbox status 2>&1 | head -12
+  echo; echo "=== COMPUTE HOURS AND COST, LAST 24H ==="
+  python3 - <<'EOF'
+import importlib.machinery, importlib.util, datetime as dt
+l = importlib.machinery.SourceFileLoader("cs", "/home/rahul/bin/comps-slack")
+spec = importlib.util.spec_from_loader("cs", l); m = importlib.util.module_from_spec(spec); l.exec_module(m)
+h = m.compute_hours(dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24))
+print(f"compute-box ~{h:.1f} h at ${m.RATE_ONDEMAND}/h on-demand = ~${h*m.RATE_ONDEMAND:.0f}; agent-box ${24*m.RATE_AGENT:.2f}/day")
+EOF
+  echo; echo "=== SLACK ALERTS SENT IN THE LAST 24H ==="
+  tail -20 "$COMPS/notify.log" 2>/dev/null | grep "alert from" | tail -8
+} > "$CTX"
+
+PROMPT='You write Rahul'"'"'s morning Slack digest for his two active Kaggle competitions, bdb and squares.
+Quantum and santa are shut down: leave them out completely, including from Needs you, even if the reports mention them.
+The context below has today'"'"'s daily report, yesterday'"'"'s for comparison, each competition'"'"'s phase and
+recent experiments, compute status and cost. Write the digest in Slack mrkdwn (*bold*, bullets with •), no
+headers with #, no tables. He reads it on his phone and opens the Claude app for details.
+
+Structure:
+1. First line: "*Comps digest <weekday> <Mon> <day>*".
+2. "*Needs you*" with one bullet per item that needs a decision or action from Rahul: what it is and why,
+   in one sentence, plus which competition session to open. Skip items that are only FYI. If nothing, write
+   "Nothing needs you today."
+3. One block per competition (bdb, squares), starting with the bold name and phase, then
+   one plain-English line on where the score stands versus the leaderboard (say whether lower or higher is
+   better), followed by exactly these three short bullets:
+   • *Changed:* what actually moved since yesterday, or "nothing" (say so plainly if a day produced no gain).
+   • *Bottleneck:* the one thing most limiting the result.
+   • *Best bet:* the single idea most likely to make a big jump, and whether we are working on it.
+   Use the What changed / Bottleneck / Best bet lines from the report when present; if one is missing, write
+   "not reported" and do not guess. No jargon, no file paths, no job ids. bdb is a judged writeup competition
+   with no score; describe progress instead, and say if it is on hold.
+4. One line on compute hours and cost in the last 24h.
+Keep the whole thing under about 2,800 characters. Be specific and factual; do not invent anything not in
+the context. Output only the digest text.'
+
+OUT=$(cd /tmp && timeout 300 claude -p --model sonnet --max-turns 1 "$PROMPT" < "$CTX" 2>/dev/null)
+if [ -z "$OUT" ] || [ ${#OUT} -lt 80 ]; then
+  echo "$(date -u +%FT%TZ) claude digest failed; posting plain digest" >> "$COMPS/notify.log"
+  if [ "${1:-}" = "--dry-run" ]; then comps-slack digest --dry-run; else comps-slack digest; fi
+  exit 0
+fi
+if [ "${1:-}" = "--dry-run" ]; then printf '%s\n' "$OUT"; exit 0; fi
+python3 - "$OUT" <<'EOF'
+import sys, importlib.machinery, importlib.util
+l = importlib.machinery.SourceFileLoader("cs", "/home/rahul/bin/comps-slack")
+spec = importlib.util.spec_from_loader("cs", l); m = importlib.util.module_from_spec(spec); l.exec_module(m)
+m.post("<!channel> " + sys.argv[1])
+m.log("claude-written digest posted")
+EOF

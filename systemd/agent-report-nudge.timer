@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily 7:15 AM Central report nudge
+
+[Timer]
+OnCalendar=*-*-* 07:15:00 America/Chicago
+Persistent=false
+
+[Install]
+WantedBy=timers.target

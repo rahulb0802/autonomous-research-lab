@@ -1,0 +1,7 @@
+[Unit]
+Description=Compact orchestrators above the context threshold
+[Service]
+Type=oneshot
+User=rahul
+Environment=HOME=/home/rahul
+ExecStart=/home/rahul/bin/agent-compact

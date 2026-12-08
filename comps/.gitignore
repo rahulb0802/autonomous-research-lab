@@ -1,0 +1,15 @@
+# ~/comps repo tracks only the shared CLAUDE.md (and this file).
+# Each competition folder is its own repo, managed by that competition's agent.
+/quantum/
+/santa/
+/squares/
+/bdb/
+/reports/
+
+.venv/
+__pycache__/
+cbox.log
+.cbox.lock
+.cbox-state.json
+.kickmix-qualtran-commit
+/.cbox-staging/

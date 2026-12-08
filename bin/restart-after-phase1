@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Restart each orchestrator once, after it reaches Phase 2, at an idle moment, so new sessions load the
+# updated subagent definitions. Conversation is kept (start-agents uses --continue and re-sends /loop).
+# Log: ~/comps/restart-watch.log
+export PATH=$HOME/bin:$HOME/.local/bin:$PATH
+LOG=~/comps/restart-watch.log
+declare -A done idle
+for s in ${SKIP:-}; do done[$s]=1; done   # competitions already restarted
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG"; }
+log "watcher started"
+deadline=$(( $(date +%s) + 24*3600 ))
+while [ $(date +%s) -lt $deadline ]; do
+  all=1
+  for c in quantum santa bdb squares; do
+    [ "${done[$c]}" = 1 ] && continue
+    all=0
+    tmux has-session -t "$c" 2>/dev/null || { log "$c: no tmux session; skipping this round"; continue; }
+    if ! grep -qE "Current phase:\**[[:space:]]*[234]" ~/comps/$c/PHASE.md 2>/dev/null; then idle[$c]=0; continue; fi
+    pane=$(tmux capture-pane -p -t "$c")
+    if echo "$pane" | grep -q "esc to interrupt" || echo "$pane" | grep -qE "^[[:space:]]*◯ " \
+       || echo "$pane" | grep -qE "[0-9]+ shells?\b|Queued"; then
+      idle[$c]=0; continue
+    fi
+    idle[$c]=$(( ${idle[$c]:-0} + 1 ))
+    if [ "${idle[$c]}" -ge 2 ]; then
+      log "$c: reached Phase 2+ and idle; restarting to load updated subagent definitions"
+      tmux kill-session -t "$c"
+      sleep 3
+      if start-agents "$c" >> "$LOG" 2>&1; then
+        sleep 3
+        tmux send-keys -t "$c" -l "Note from Rahul's setup: your session was restarted to load updated subagent definitions. If a background shell was running it was killed; cbox jobs are unaffected (check cbox status). Re-check anything a background command was doing, then continue."
+        sleep 0.5; tmux send-keys -t "$c" Enter
+        log "$c: restarted OK (conversation resumed, /loop re-sent, restart note sent)"
+      else
+        log "$c: RESTART FAILED; check: tmux attach -t $c"
+      fi
+      done[$c]=1
+    fi
+  done
+  [ $all = 1 ] && { log "all four restarted; watcher exiting"; exit 0; }
+  sleep 60
+done
+log "watcher timed out after 24h"
